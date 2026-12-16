@@ -20,8 +20,6 @@ const bot = new TelegramBot(BOT_TOKEN, { polling: true });
 // Инициализация OpenAI (для генерации блюд)
 let openai = null;
 if (process.env.OPENAI_API_KEY) {
-  // Строим baseURL для Cloudflare Workers AI
-  // Приоритет: если есть CLOUDFLARE_ACCOUNT_ID — строим URL сами
   let baseURL;
   if (process.env.CLOUDFLARE_ACCOUNT_ID) {
     baseURL = `https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/ai/v1`;
@@ -62,13 +60,29 @@ function saveData(data) {
 
 function getDefaultData() {
   return {
-    tasks: {}, // текущие задания
-    history: [], // история заданий
-    cookingIdeas: [], // последние идеи блюд
+    tasks: {},
+    history: [],
+    cookingIdeas: [],
+    stats: {
+      totalAssigned: 0,
+      totalCancelled: 0,
+      totalCooking: 0,
+      userStats: {},
+    },
   };
 }
 
 let appData = loadData();
+// Миграция: если stats нет в данных — добавляем
+if (!appData.stats) {
+  appData.stats = {
+    totalAssigned: 0,
+    totalCancelled: 0,
+    totalCooking: 0,
+    userStats: {},
+  };
+  saveData(appData);
+}
 
 // ============ КАТЕГОРИИ ЗАДАНИЙ ============
 
@@ -173,12 +187,12 @@ function getMainMenu() {
       ['📋 Текущие задания', '📜 История'],
       ['🍳 Что приготовить?'],
       ['❌ Отменить задание'],
+      ['📊 Статистика'],
     ],
     resize_keyboard: true,
   };
 }
 
-// Кнопки навигации: Назад (на предыдущую страницу) + Главное меню
 function getNavigationButtons() {
   return ['◀️ Назад', '🏠 Главное меню'];
 }
@@ -219,7 +233,7 @@ function getMealTypeKeyboard() {
 
 function getIngredientGroupKeyboard() {
   const buttons = Object.keys(INGREDIENTS).map(g => [g]);
-  buttons.push(['✅ Сгенерировать идею']);
+  buttons.push(['✅ Сгенерировать идеи']);
   buttons.push(getNavigationButtons());
   return {
     keyboard: buttons,
@@ -252,7 +266,7 @@ function getCancelKeyboard() {
 
 // ============ ЛОГИКА ЗАДАНИЙ ============
 
-function assignTask(taskName, category) {
+function assignTask(taskName, category, userId) {
   const users = Object.values(USERS);
   const assignedTo = users[Math.floor(Math.random() * users.length)];
   const today = new Date().toISOString().split('T')[0];
@@ -269,8 +283,16 @@ function assignTask(taskName, category) {
 
   appData.tasks[today] = appData.tasks[today] || [];
   appData.tasks[today].push(task);
-  saveData(appData);
 
+  // Обновляем статистику
+  appData.stats.totalAssigned++;
+  const uid = String(assignedTo.id);
+  if (!appData.stats.userStats[uid]) {
+    appData.stats.userStats[uid] = { name: assignedTo.name, assigned: 0, cancelled: 0 };
+  }
+  appData.stats.userStats[uid].assigned++;
+
+  saveData(appData);
   return task;
 }
 
@@ -278,10 +300,20 @@ function cancelTask(taskIndex) {
   const today = new Date().toISOString().split('T')[0];
   if (appData.tasks[today] && appData.tasks[today][taskIndex]) {
     appData.tasks[today][taskIndex].status = 'cancelled';
-    appData.history.push({
+    const cancelledTask = {
       ...appData.tasks[today][taskIndex],
       cancelledAt: new Date().toISOString(),
-    });
+    };
+    appData.history.push(cancelledTask);
+
+    // Обновляем статистику
+    appData.stats.totalCancelled++;
+    const uid = String(cancelledTask.assignedTo);
+    if (!appData.stats.userStats[uid]) {
+      appData.stats.userStats[uid] = { name: cancelledTask.assignedToName, assigned: 0, cancelled: 0 };
+    }
+    appData.stats.userStats[uid].cancelled++;
+
     saveData(appData);
     return true;
   }
@@ -297,25 +329,56 @@ function getActiveTasks() {
   return getTodayTasks().filter(t => t.status === 'active');
 }
 
+// ============ СТАТИСТИКА ============
+
+function getStatsMessage() {
+  const stats = appData.stats;
+  const users = Object.values(USERS);
+
+  let msg = '📊 *Статистика*\n\n';
+  msg += `🎲 Всего заданий распределено: *${stats.totalAssigned}*\n`;
+  msg += `❌ Всего отменено: *${stats.totalCancelled}*\n`;
+  msg += `🍳 Всего идей блюд: *${stats.totalCooking}*\n\n`;
+
+  msg += '👤 *По пользователям:*\n\n';
+  users.forEach(user => {
+    const uid = String(user.id);
+    const uStat = stats.userStats[uid] || { assigned: 0, cancelled: 0 };
+    msg += `*${user.name}*\n`;
+    msg += `  📋 Назначено: ${uStat.assigned}\n`;
+    msg += `  ❌ Отменено: ${uStat.cancelled}\n`;
+    msg += `  ✅ Выполнено (расчётное): ${uStat.assigned - uStat.cancelled}\n\n`;
+  });
+
+  return msg;
+}
+
 // ============ AI ГЕНЕРАЦИЯ БЛЮД ============
 
-async function generateMealIdea(mealType, ingredients, preferences) {
+async function generateMealIdeas(mealType, ingredients) {
   if (!openai) {
     return '⚠️ AI не подключён. Добавьте OPENAI_API_KEY в .env файл для генерации идей блюд.';
   }
 
   const model = process.env.OPENAI_MODEL || 'gpt-4o-mini';
 
-  const prompt = `Ты — кулинарный помощник. Предложи ОДНУ идею блюда на основе следующих параметров:
+  const prompt = `Ты — креативный кулинарный помощник. На основе выбранных пользователем ингредиентов предложи 3-5 РАЗНЫХ идей блюд.
 
-Тип приёма пищи: ${mealType}
+ВАЖНЫЕ ПРАВИЛА:
+- НЕ нужно использовать ВСЕ выбранные ингредиенты в одном блюде
+- Каждое блюдо должно быть вкусным и сбалансированным
+- Можно добавлять базовые продукты сверх выбранного (масло, соль, специи, зелень и т.д.) для целостности блюда
+- Блюда должны подходить для типа приёма пищи: ${mealType}
+- Не повторяйся — каждое блюдо должно быть уникальным
+
 Выбранные ингредиенты: ${ingredients.join(', ')}
-${preferences ? `Дополнительные предпочтения: ${preferences}` : ''}
 
-Ответь в формате:
-🍽️ **Название блюда**
-Краткое описание (1-2 предложения, без рецепта)
-💡 Совет: один короткий совет по приготовлению
+Ответь СТРОГО в формате для каждого блюда:
+
+🍽️ *Название блюда*
+Краткое описание (1-2 предложения)
+🛒 Нужно: список основных продуктов
+💡 Совет: один короткий совет
 
 Отвечай на русском языке. Будь креативным!`;
 
@@ -323,11 +386,11 @@ ${preferences ? `Дополнительные предпочтения: ${prefer
     const completion = await openai.chat.completions.create({
       model: model,
       messages: [
-        { role: 'system', content: 'Ты — креативный кулинарный помощник. Предлагаешь идеи блюд без подробных рецептов. Отвечаешь на русском языке.' },
+        { role: 'system', content: 'Ты — креативный кулинарный помощник. Предлагаешь несколько идей блюд без подробных рецептов. Отвечаешь на русском языке. Каждое блюдо должно быть сбалансированным и не обязательно использовать все ингредиенты.' },
         { role: 'user', content: prompt }
       ],
-      max_tokens: 300,
-      temperature: 0.8,
+      max_tokens: 800,
+      temperature: 0.9,
     });
 
     return completion.choices[0].message.content;
@@ -337,9 +400,8 @@ ${preferences ? `Дополнительные предпочтения: ${prefer
     if (error.status) console.error('  Статус:', error.status);
     if (error.error) console.error('  Детали:', JSON.stringify(error.error));
 
-    // Понятное сообщение пользователю
     if (error.status === 401) {
-      return '⚠️ Неверный API ключ Cloudflare. Проверь OPENAI_API_KEY.';
+      return '⚠️ Неверный API ключ. Проверь OPENAI_API_KEY.';
     } else if (error.status === 404) {
       return '⚠️ Модель не найдена. Проверь OPENAI_MODEL и CLOUDFLARE_ACCOUNT_ID.';
     } else if (error.status === 403) {
@@ -351,62 +413,58 @@ ${preferences ? `Дополнительные предпочтения: ${prefer
 
 // ============ ФУНКЦИИ НАВИГАЦИИ ============
 
-// Показать главное меню
 function showMainMenu(chatId, userName) {
   setUserState(chatId, { menu: 'main' });
   bot.sendMessage(chatId,
-    `🏠 *Главное меню*\\n\\nПривет, ${userName}! 👋\\n\\nВыбери действие:`,
+    `🏠 *Главное меню*\n\nПривет, ${userName}! 👋\n\nВыбери действие:`,
     { parse_mode: 'Markdown', reply_markup: getMainMenu() }
   );
 }
 
-// Кнопка "Назад" — возвращает на предыдущую страницу
 function handleBackButton(chatId, state, userName) {
   switch (state.menu) {
     case 'categories':
-      // Из выбора категории → в главное меню (т.к. категория — это первый уровень)
       showMainMenu(chatId, userName);
       break;
 
     case 'tasks':
-      // Из выбора задания → назад к категориям
       setUserState(chatId, { menu: 'categories' });
       bot.sendMessage(chatId,
-        '📂 *Выбери категорию задания:*\\n\\nНажми на нужную категорию:',
+        '📂 *Выбери категорию задания:*\n\nНажми на нужную категорию:',
         { parse_mode: 'Markdown', reply_markup: getCategoryKeyboard() }
       );
       break;
 
     case 'meal_type':
-      // Из выбора типа блюда → в главное меню
       showMainMenu(chatId, userName);
       break;
 
     case 'ingredient_groups':
-      // Из выбора групп ингредиентов → назад к типу блюда
       setUserState(chatId, { menu: 'meal_type', selectedIngredients: state.selectedIngredients || [] });
       bot.sendMessage(chatId,
-        '🍳 *Что приготовить?*\\n\\nВыбери тип приёма пищи:',
+        '🍳 *Что приготовить?*\n\nВыбери тип приёма пищи:',
         { parse_mode: 'Markdown', reply_markup: getMealTypeKeyboard() }
       );
       break;
 
     case 'ingredients':
-      // Из выбора конкретных ингредиентов → назад к группам
       setUserState(chatId, { ...state, menu: 'ingredient_groups', currentGroup: null });
       const selected = state.selectedIngredients || [];
-      let msg = '🧺 *Выбранные ингредиенты:*\\n';
+      let msg = '🧺 *Выбранные ингредиенты:*\n';
       if (selected.length > 0) {
-        msg += selected.join(', ') + '\\n\\n';
+        msg += selected.join(', ') + '\n\n';
       } else {
-        msg += '_пока ничего не выбрано_\\n\\n';
+        msg += '_пока ничего не выбрано_\n\n';
       }
-      msg += 'Выбери ещё группу или сгенерируй идею:';
+      msg += 'Выбери ещё группу или сгенерируй идеи:';
       bot.sendMessage(chatId, msg, { parse_mode: 'Markdown', reply_markup: getIngredientGroupKeyboard() });
       break;
 
     case 'cancel':
-      // Из отмены задания → в главное меню
+      showMainMenu(chatId, userName);
+      break;
+
+    case 'stats':
       showMainMenu(chatId, userName);
       break;
 
@@ -423,7 +481,6 @@ bot.on('message', async (msg) => {
   const userId = msg.from.id;
   const text = msg.text;
 
-  // Проверка доступа
   if (!ALLOWED_IDS.includes(userId)) {
     bot.sendMessage(chatId, '⛔ У вас нет доступа к этому боту.');
     return;
@@ -444,7 +501,7 @@ bot.on('message', async (msg) => {
     return;
   }
 
-  // === КНОПКА "НАЗАД" — возврат на предыдущую страницу ===
+  // === КНОПКА "НАЗАД" ===
   if (text === '◀️ Назад') {
     handleBackButton(chatId, state, userName);
     return;
@@ -454,7 +511,7 @@ bot.on('message', async (msg) => {
   if (text === '🎲 Распределить задание') {
     setUserState(chatId, { menu: 'categories' });
     bot.sendMessage(chatId,
-      '📂 *Выбери категорию задания:*\\n\\nНажми на нужную категорию:',
+      '📂 *Выбери категорию задания:*\n\nНажми на нужную категорию:',
       { parse_mode: 'Markdown', reply_markup: getCategoryKeyboard() }
     );
     return;
@@ -464,7 +521,7 @@ bot.on('message', async (msg) => {
   if (state.menu === 'categories' && TASK_CATEGORIES[text]) {
     setUserState(chatId, { menu: 'tasks', category: text });
     bot.sendMessage(chatId,
-      `${TASK_CATEGORIES[text].icon} *${text}*\\n\\nВыбери конкретное задание:`,
+      `${TASK_CATEGORIES[text].icon} *${text}*\n\nВыбери конкретное задание:`,
       { parse_mode: 'Markdown', reply_markup: getTaskKeyboard(text) }
     );
     return;
@@ -474,15 +531,15 @@ bot.on('message', async (msg) => {
   if (state.menu === 'tasks' && state.category) {
     const tasks = TASK_CATEGORIES[state.category].tasks;
     if (tasks.includes(text)) {
-      const task = assignTask(text, state.category);
+      const task = assignTask(text, state.category, userId);
       setUserState(chatId, { menu: 'main' });
 
       const statusEmoji = task.assignedTo == userId ? '👈 это ты!' : '👉 это не ты';
       bot.sendMessage(chatId,
-        `🎲 *Задание распределено!*\\n\\n` +
-        `📋 Задание: *${text}*\\n` +
-        `📂 Категория: ${state.category}\\n` +
-        `👤 Выполняет: *${task.assignedToName}* ${statusEmoji}\\n\\n` +
+        `🎲 *Задание распределено!*\n\n` +
+        `📋 Задание: *${text}*\n` +
+        `📂 Категория: ${state.category}\n` +
+        `👤 Выполняет: *${task.assignedToName}* ${statusEmoji}\n\n` +
         `Удачи! 💪`,
         { parse_mode: 'Markdown', reply_markup: getMainMenu() }
       );
@@ -496,15 +553,15 @@ bot.on('message', async (msg) => {
 
     if (activeTasks.length === 0) {
       bot.sendMessage(chatId,
-        '📋 *Текущие задания*\\n\\n✅ На сегодня заданий нет! Все свободны 🎉',
+        '📋 *Текущие задания*\n\n✅ На сегодня заданий нет! Все свободны 🎉',
         { parse_mode: 'Markdown', reply_markup: getMainMenu() }
       );
     } else {
-      let msg = '📋 *Текущие задания на сегодня:*\\n\\n';
+      let msg = '📋 *Текущие задания на сегодня:*\n\n';
       activeTasks.forEach((task, idx) => {
         const isYou = task.assignedTo == userId;
         const marker = isYou ? ' 👈 ТЫ' : '';
-        msg += `${idx + 1}. ${task.category}\\n   📝 ${task.task}\\n   👤 ${task.assignedToName}${marker}\\n\\n`;
+        msg += `${idx + 1}. ${task.category}\n   📝 ${task.task}\n   👤 ${task.assignedToName}${marker}\n\n`;
       });
       bot.sendMessage(chatId, msg, { parse_mode: 'Markdown', reply_markup: getMainMenu() });
     }
@@ -518,16 +575,30 @@ bot.on('message', async (msg) => {
 
     if (todayHistory.length === 0) {
       bot.sendMessage(chatId,
-        '📜 *История*\\n\\nПока нет отменённых заданий за сегодня.',
+        '📜 *История*\n\nПока нет отменённых заданий за сегодня.',
         { parse_mode: 'Markdown', reply_markup: getMainMenu() }
       );
     } else {
-      let msg = '📜 *Отменённые задания за сегодня:*\\n\\n';
+      let msg = '📜 *Отменённые задания за сегодня:*\n\n';
       todayHistory.forEach((task, idx) => {
-        msg += `${idx + 1}. ~~${task.task}~~ (${task.assignedToName})\\n`;
+        msg += `${idx + 1}. ~~${task.task}~~ (${task.assignedToName})\n`;
       });
       bot.sendMessage(chatId, msg, { parse_mode: 'Markdown', reply_markup: getMainMenu() });
     }
+    return;
+  }
+
+  // === СТАТИСТИКА ===
+  if (text === '📊 Статистика') {
+    setUserState(chatId, { menu: 'stats' });
+    const statsMsg = getStatsMessage();
+    bot.sendMessage(chatId, statsMsg, {
+      parse_mode: 'Markdown',
+      reply_markup: {
+        keyboard: [getNavigationButtons()],
+        resize_keyboard: true,
+      },
+    });
     return;
   }
 
@@ -543,13 +614,13 @@ bot.on('message', async (msg) => {
     }
 
     setUserState(chatId, { menu: 'cancel' });
-    let msg = '❌ *Какое задание отменить?*\\n\\nВыбери номер:\\n\\n';
+    let msg = '❌ *Какое задание отменить?*\n\nВыбери номер:\n\n';
     activeTasks.forEach((task, idx) => {
       const isYou = task.assignedTo == userId;
       const marker = isYou ? ' 👈 ТЫ' : '';
-      msg += `${idx + 1}. ${task.task} (${task.assignedToName})${marker}\\n`;
+      msg += `${idx + 1}. ${task.task} (${task.assignedToName})${marker}\n`;
     });
-    msg += '\\nНапиши номер задания:';
+    msg += '\nНапиши номер задания:';
     bot.sendMessage(chatId, msg, { parse_mode: 'Markdown', reply_markup: getCancelKeyboard() });
     return;
   }
@@ -560,7 +631,6 @@ bot.on('message', async (msg) => {
     if (!isNaN(num) && num > 0) {
       const activeTasks = getActiveTasks();
       if (num <= activeTasks.length) {
-        // Находим индекс в общем массиве
         const today = new Date().toISOString().split('T')[0];
         const allToday = appData.tasks[today] || [];
         const taskToCancel = activeTasks[num - 1];
@@ -587,7 +657,7 @@ bot.on('message', async (msg) => {
   if (text === '🍳 Что приготовить?') {
     setUserState(chatId, { menu: 'meal_type' });
     bot.sendMessage(chatId,
-      '🍳 *Что приготовить?*\\n\\nВыбери тип приёма пищи:',
+      '🍳 *Что приготовить?*\n\nВыбери тип приёма пищи:',
       { parse_mode: 'Markdown', reply_markup: getMealTypeKeyboard() }
     );
     return;
@@ -597,7 +667,7 @@ bot.on('message', async (msg) => {
   if (state.menu === 'meal_type' && MEAL_TYPES.includes(text)) {
     setUserState(chatId, { menu: 'ingredient_groups', mealType: text, selectedIngredients: [] });
     bot.sendMessage(chatId,
-      `${text}\\n\\nТеперь выбери группы ингредиентов, которые хочешь использовать:`,
+      `${text}\n\nТеперь выбери группы ингредиентов, которые хочешь использовать:`,
       { parse_mode: 'Markdown', reply_markup: getIngredientGroupKeyboard() }
     );
     return;
@@ -611,7 +681,7 @@ bot.on('message', async (msg) => {
       currentGroup: text
     });
     bot.sendMessage(chatId,
-      `${text}\\n\\nВыбери конкретные ингредиенты (можно несколько):`,
+      `${text}\n\nВыбери конкретные ингредиенты (можно несколько):`,
       { parse_mode: 'Markdown', reply_markup: getIngredientKeyboard(text) }
     );
     return;
@@ -628,7 +698,7 @@ bot.on('message', async (msg) => {
       }
       setUserState(chatId, { ...state, selectedIngredients: selected });
       bot.sendMessage(chatId,
-        `✅ Добавлено: *${text}*\\n\\nВыбрано: ${selected.join(', ')}\\n\\nПродолжай выбирать или нажми "Готово — сгенерировать":`,
+        `✅ Добавлено: *${text}*\n\nВыбрано: ${selected.join(', ')}\n\nПродолжай выбирать или нажми "Готово — сгенерировать":`,
         { parse_mode: 'Markdown', reply_markup: getIngredientKeyboard(state.currentGroup) }
       );
       return;
@@ -641,14 +711,18 @@ bot.on('message', async (msg) => {
         return;
       }
 
-      // Генерируем идею блюда
-      bot.sendMessage(chatId, '🤖 Генерирую идею блюда...');
+      bot.sendMessage(chatId, '🤖 Генерирую идеи блюд...');
 
-      const idea = await generateMealIdea(state.mealType, selected);
+      const ideas = await generateMealIdeas(state.mealType, selected);
+
+      // Обновляем статистику
+      appData.stats.totalCooking++;
+      saveData(appData);
+
       setUserState(chatId, { menu: 'main' });
 
       bot.sendMessage(chatId,
-        `🍳 *Идея блюда для ${state.mealType}:*\\n\\n${idea}\\n\\n_Ингредиенты: ${selected.join(', ')}_`,
+        `🍳 *Идеи блюд для ${state.mealType}:*\n\n${ideas}\n\n_Выбранные ингредиенты: ${selected.join(', ')}_`,
         { parse_mode: 'Markdown', reply_markup: getMainMenu() }
       );
       return;
@@ -656,26 +730,30 @@ bot.on('message', async (msg) => {
   }
 
   // === ГЕНЕРАЦИЯ из групп ингредиентов ===
-  if (state.menu === 'ingredient_groups' && text === '✅ Сгенерировать идею') {
+  if (state.menu === 'ingredient_groups' && text === '✅ Сгенерировать идеи') {
     const selected = state.selectedIngredients || [];
     if (selected.length === 0) {
       bot.sendMessage(chatId, '⚠️ Выбери хотя бы один ингредиент! Нажми на группу и выбери продукты.');
       return;
     }
 
-    bot.sendMessage(chatId, '🤖 Генерирую идею блюда...');
-    const idea = await generateMealIdea(state.mealType, selected);
+    bot.sendMessage(chatId, '🤖 Генерирую идеи блюд...');
+    const ideas = await generateMealIdeas(state.mealType, selected);
+
+    // Обновляем статистику
+    appData.stats.totalCooking++;
+    saveData(appData);
+
     setUserState(chatId, { menu: 'main' });
 
     bot.sendMessage(chatId,
-      `🍳 *Идея блюда для ${state.mealType}:*\\n\\n${idea}\\n\\n_Ингредиенты: ${selected.join(', ')}_`,
+      `🍳 *Идеи блюд для ${state.mealType}:*\n\n${ideas}\n\n_Выбранные ингредиенты: ${selected.join(', ')}_`,
       { parse_mode: 'Markdown', reply_markup: getMainMenu() }
     );
     return;
   }
 
   // === ДЕФОЛТ ===
-  // Если ничего не подошло — возвращаем в главное меню
   setUserState(chatId, { menu: 'main' });
   bot.sendMessage(chatId,
     '🤔 Не понял команду. Вот главное меню:',
