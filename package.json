@@ -1,0 +1,15 @@
+{
+  "name": "household-bot",
+  "version": "1.0.0",
+  "description": "Telegram бот для распределения бытовых задач",
+  "main": "bot.js",
+  "scripts": {
+    "start": "node bot.js",
+    "build": "echo 'Bot ready to deploy'"
+  },
+  "dependencies": {
+    "dotenv": "^16.6.1",
+    "node-telegram-bot-api": "^0.64.0",
+    "openai": "^4.104.0"
+  }
+}
