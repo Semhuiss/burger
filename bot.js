@@ -20,8 +20,6 @@ const bot = new TelegramBot(BOT_TOKEN, { polling: true });
 // Инициализация OpenAI (для генерации блюд)
 let openai = null;
 if (process.env.OPENAI_API_KEY) {
-  // Строим baseURL для Cloudflare Workers AI
-  // Приоритет: если есть CLOUDFLARE_ACCOUNT_ID — строим URL сами
   let baseURL;
   if (process.env.CLOUDFLARE_ACCOUNT_ID) {
     baseURL = `https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/ai/v1`;
@@ -62,19 +60,39 @@ function saveData(data) {
 
 function getDefaultData() {
   return {
-    tasks: {}, // текущие задания
-    history: [], // история заданий
-    cookingIdeas: [], // последние идеи блюд
+    tasks: {},
+    history: [],
+    completedTasks: [],
+    cookingIdeas: [],
+    stats: {
+      [process.env.USER1_ID]: { xp: 0, level: 1, completedCount: 0, streak: 0, lastCompletedDate: null, achievements: [] },
+      [process.env.USER2_ID]: { xp: 0, level: 1, completedCount: 0, streak: 0, lastCompletedDate: null, achievements: [] },
+    },
   };
 }
 
 let appData = loadData();
+
+// Инициализация stats если нет
+if (!appData.stats) {
+  appData.stats = {
+    [process.env.USER1_ID]: { xp: 0, level: 1, completedCount: 0, streak: 0, lastCompletedDate: null, achievements: [] },
+    [process.env.USER2_ID]: { xp: 0, level: 1, completedCount: 0, streak: 0, lastCompletedDate: null, achievements: [] },
+  };
+  saveData(appData);
+}
+
+if (!appData.completedTasks) {
+  appData.completedTasks = [];
+  saveData(appData);
+}
 
 // ============ КАТЕГОРИИ ЗАДАНИЙ ============
 
 const TASK_CATEGORIES = {
   '🧹 Уборка': {
     icon: '🧹',
+    xp: 15,
     tasks: [
       'Уборка в ванной',
       'Уборка на кухне',
@@ -90,6 +108,7 @@ const TASK_CATEGORIES = {
   },
   '🍽️ Посуда': {
     icon: '🍽️',
+    xp: 10,
     tasks: [
       'Помыть посуду',
       'Разгрузить посудомойку',
@@ -100,6 +119,7 @@ const TASK_CATEGORIES = {
   },
   '🛒 Покупки': {
     icon: '🛒',
+    xp: 20,
     tasks: [
       'Сходить в магазин',
       'Заказать продукты онлайн',
@@ -110,6 +130,7 @@ const TASK_CATEGORIES = {
   },
   '👕 Стирка': {
     icon: '👕',
+    xp: 12,
     tasks: [
       'Постирать бельё',
       'Развесить бельё',
@@ -120,6 +141,7 @@ const TASK_CATEGORIES = {
   },
   '🐾 Питомцы': {
     icon: '🐾',
+    xp: 8,
     tasks: [
       'Покормить питомца',
       'Помыть миски питомца',
@@ -127,8 +149,25 @@ const TASK_CATEGORIES = {
       'Погулять с питомцем',
     ],
   },
+  '🍳 Готовка': {
+    icon: '🍳',
+    xp: 25,
+    tasks: [
+      'Приготовить завтрак',
+      'Приготовить обед',
+      'Приготовить ужин',
+      'Приготовить десерт',
+      'Приготовить перекус',
+      'Испечь что-то',
+      'Сделать салат',
+      'Сварить суп',
+      'Приготовить гарнир',
+      'Сделать смузи/напиток',
+    ],
+  },
   '🔧 Другое': {
     icon: '🔧',
+    xp: 10,
     tasks: [
       'Вынести мусор',
       'Полить цветы',
@@ -152,6 +191,124 @@ const INGREDIENTS = {
 
 const MEAL_TYPES = ['🌅 Завтрак', '☀️ Обед', '🌙 Ужин'];
 
+// ============ ИГРОВАЯ СИСТЕМА ============
+
+const LEVELS = [
+  { level: 1, title: '🌱 Новичок', xpNeeded: 0 },
+  { level: 2, title: '🏠 Помощник', xpNeeded: 50 },
+  { level: 3, title: '⚡ Активист', xpNeeded: 120 },
+  { level: 4, title: '🔥 Мастер быта', xpNeeded: 250 },
+  { level: 5, title: '💎 Легенда дома', xpNeeded: 500 },
+  { level: 6, title: '👑 Повелитель чистоты', xpNeeded: 800 },
+  { level: 7, title: '🌟 Божество порядка', xpNeeded: 1200 },
+];
+
+const ACHIEVEMENTS = {
+  first_task: { name: '🎯 Первое задание', desc: 'Выполни первое задание', condition: (stats) => stats.completedCount >= 1 },
+  ten_tasks: { name: '🔟 Десяточка', desc: 'Выполни 10 заданий', condition: (stats) => stats.completedCount >= 10 },
+  twenty_five: { name: '🏅 Четвертак', desc: 'Выполни 25 заданий', condition: (stats) => stats.completedCount >= 25 },
+  fifty_tasks: { name: '🏆 Полтинник', desc: 'Выполни 50 заданий', condition: (stats) => stats.completedCount >= 50 },
+  hundred_tasks: { name: '💯 Сотня', desc: 'Выполни 100 заданий', condition: (stats) => stats.completedCount >= 100 },
+  streak_3: { name: '🔥 Серия x3', desc: 'Выполняй задания 3 дня подряд', condition: (stats) => stats.streak >= 3 },
+  streak_7: { name: '⚡ Неделя мощи', desc: 'Выполняй задания 7 дней подряд', condition: (stats) => stats.streak >= 7 },
+  streak_30: { name: '🌟 Месяц легенд', desc: 'Выполняй задания 30 дней подряд', condition: (stats) => stats.streak >= 30 },
+  cook_master: { name: '🍳 Шеф-повар', desc: 'Выполни 10 заданий по готовке', condition: (stats) => (stats.cookingCount || 0) >= 10 },
+  clean_freak: { name: '🧹 Чистюля', desc: 'Выполни 15 заданий по уборке', condition: (stats) => (stats.cleaningCount || 0) >= 15 },
+  level_3: { name: '⚡ Активист', desc: 'Достигни 3 уровня', condition: (stats) => stats.level >= 3 },
+  level_5: { name: '💎 Легенда', desc: 'Достигни 5 уровня', condition: (stats) => stats.level >= 5 },
+};
+
+function getLevel(xp) {
+  let currentLevel = LEVELS[0];
+  let nextLevel = LEVELS[1];
+
+  for (let i = LEVELS.length - 1; i >= 0; i--) {
+    if (xp >= LEVELS[i].xpNeeded) {
+      currentLevel = LEVELS[i];
+      nextLevel = LEVELS[i + 1] || null;
+      break;
+    }
+  }
+
+  return { currentLevel, nextLevel };
+}
+
+function getXPBar(xp, nextLevelXP, currentLevelXP) {
+  const progress = nextLevelXP ? (xp - currentLevelXP) / (nextLevelXP - currentLevelXP) : 1;
+  const filled = Math.round(progress * 10);
+  const empty = 10 - filled;
+  return '█'.repeat(filled) + '░'.repeat(empty);
+}
+
+function checkAndAwardAchievements(userId) {
+  const stats = appData.stats[userId];
+  if (!stats) return [];
+
+  const newAchievements = [];
+
+  for (const [key, achievement] of Object.entries(ACHIEVEMENTS)) {
+    if (!stats.achievements.includes(key) && achievement.condition(stats)) {
+      stats.achievements.push(key);
+      newAchievements.push(achievement);
+    }
+  }
+
+  if (newAchievements.length > 0) {
+    saveData(appData);
+  }
+
+  return newAchievements;
+}
+
+function completeTask(taskIndex, userId) {
+  const today = new Date().toISOString().split('T')[0];
+  if (appData.tasks[today] && appData.tasks[today][taskIndex]) {
+    const task = appData.tasks[today][taskIndex];
+    task.status = 'completed';
+    task.completedBy = userId;
+    task.completedAt = new Date().toISOString();
+
+    // Добавляем в completedTasks
+    appData.completedTasks.push({ ...task });
+
+    // Начисляем XP
+    const category = TASK_CATEGORIES[task.category];
+    const xpEarned = category ? category.xp : 10;
+
+    const stats = appData.stats[userId];
+    if (stats) {
+      stats.xp += xpEarned;
+      stats.completedCount += 1;
+
+      // Обновляем серию
+      const yesterday = new Date(Date.now() - 86400000).toISOString().split('T')[0];
+      if (stats.lastCompletedDate === yesterday) {
+        stats.streak += 1;
+      } else if (stats.lastCompletedDate !== today) {
+        stats.streak = 1;
+      }
+      stats.lastCompletedDate = today;
+
+      // Считаем по категориям
+      if (task.category === '🍳 Готовка') {
+        stats.cookingCount = (stats.cookingCount || 0) + 1;
+      }
+      if (task.category === '🧹 Уборка') {
+        stats.cleaningCount = (stats.cleaningCount || 0) + 1;
+      }
+
+      // Обновляем уровень
+      const { currentLevel } = getLevel(stats.xp);
+      stats.level = currentLevel.level;
+    }
+
+    saveData(appData);
+
+    return { task, xpEarned };
+  }
+  return null;
+}
+
 // ============ СОСТОЯНИЯ ПОЛЬЗОВАТЕЛЕЙ ============
 
 const userStates = {};
@@ -172,7 +329,8 @@ function getMainMenu() {
       ['🎲 Распределить задание'],
       ['📋 Текущие задания', '📜 История'],
       ['🍳 Что приготовить?'],
-      ['❌ Отменить задание'],
+      ['❌ Отменить задание', '✅ Выполнено'],
+      ['📊 Статистика'],
     ],
     resize_keyboard: true,
   };
@@ -344,7 +502,6 @@ ${preferences ? `Дополнительные предпочтения: ${prefer
     if (error.status) console.error('  Статус:', error.status);
     if (error.error) console.error('  Детали:', JSON.stringify(error.error));
 
-    // Понятное сообщение пользователю
     if (error.status === 401) {
       return '⚠️ Неверный API ключ Cloudflare. Проверь OPENAI_API_KEY.';
     } else if (error.status === 404) {
@@ -354,6 +511,72 @@ ${preferences ? `Дополнительные предпочтения: ${prefer
     }
     return `⚠️ Ошибка AI: ${error.message || 'неизвестная ошибка'}. Попробуй позже.`;
   }
+}
+
+// ============ СТАТИСТИКА ============
+
+function getStatsMessage(userId) {
+  const users = Object.values(USERS);
+  let msg = '📊 *ИГРОВАЯ СТАТИСТИКА* 📊\n\n';
+  msg += '═══════════════════════\n\n';
+
+  for (const user of users) {
+    const stats = appData.stats[user.id] || { xp: 0, level: 1, completedCount: 0, streak: 0, achievements: [] };
+    const { currentLevel, nextLevel } = getLevel(stats.xp);
+    const isYou = user.id == userId;
+    const marker = isYou ? ' 👈 ТЫ' : '';
+
+    msg += `${currentLevel.title}${marker}\n`;
+    msg += `👤 *${user.name}*\n`;
+    msg += `⭐ Уровень: ${stats.level}\n`;
+    msg += `✨ XP: ${stats.xp}`;
+
+    if (nextLevel) {
+      const bar = getXPBar(stats.xp, nextLevel.xpNeeded, currentLevel.xpNeeded);
+      msg += `/${nextLevel.xpNeeded}\n`;
+      msg += `${bar}\n`;
+    } else {
+      msg += ' (MAX)\n';
+    }
+
+    msg += `📝 Выполнено заданий: ${stats.completedCount}\n`;
+    msg += `🔥 Серия дней: ${stats.streak}\n`;
+    msg += `🏅 Достижений: ${stats.achievements.length}/${Object.keys(ACHIEVEMENTS).length}\n`;
+    msg += '\n───────────────────────\n\n';
+  }
+
+  // Таблица лидеров
+  msg += '🏆 *ТАБЛИЦА ЛИДЕРОВ:*\n\n';
+  const sortedUsers = users.sort((a, b) => {
+    const statsA = appData.stats[a.id] || { xp: 0 };
+    const statsB = appData.stats[b.id] || { xp: 0 };
+    return statsB.xp - statsA.xp;
+  });
+
+  sortedUsers.forEach((user, idx) => {
+    const stats = appData.stats[user.id] || { xp: 0, completedCount: 0 };
+    const medal = idx === 0 ? '🥇' : '🥈';
+    msg += `${medal} ${user.name}: ${stats.xp} XP (${stats.completedCount} заданий)\n`;
+  });
+
+  msg += '\n═══════════════════════\n';
+
+  return msg;
+}
+
+function getAchievementsMessage(userId) {
+  const stats = appData.stats[userId] || { achievements: [] };
+  let msg = '🏅 *ДОСТИЖЕНИЯ*\n\n';
+
+  for (const [key, achievement] of Object.entries(ACHIEVEMENTS)) {
+    const unlocked = stats.achievements.includes(key);
+    const icon = unlocked ? '✅' : '🔒';
+    const name = unlocked ? achievement.name : '???';
+    const desc = unlocked ? achievement.desc : 'Ещё не получено';
+    msg += `${icon} *${name}*\n   ${desc}\n\n`;
+  }
+
+  return msg;
 }
 
 // ============ ОБРАБОТКА СООБЩЕНИЙ ============
@@ -396,7 +619,7 @@ bot.on('message', async (msg) => {
   if (state.menu === 'categories' && TASK_CATEGORIES[text]) {
     setUserState(chatId, { menu: 'tasks', category: text });
     bot.sendMessage(chatId,
-      `${TASK_CATEGORIES[text].icon} *${text}*\n\nВыбери конкретное задание:`,
+      `${TASK_CATEGORIES[text].icon} *${text}*\n\n💫 XP за выполнение: *${TASK_CATEGORIES[text].xp}*\n\nВыбери конкретное задание:`,
       { parse_mode: 'Markdown', reply_markup: getTaskKeyboard(text) }
     );
     return;
@@ -410,11 +633,13 @@ bot.on('message', async (msg) => {
       setUserState(chatId, { menu: 'main' });
 
       const statusEmoji = task.assignedTo == userId ? '👈 это ты!' : '👉 это не ты';
+      const category = TASK_CATEGORIES[state.category];
       bot.sendMessage(chatId,
         `🎲 *Задание распределено!*\n\n` +
         `📋 Задание: *${text}*\n` +
         `📂 Категория: ${state.category}\n` +
-        `👤 Выполняет: *${task.assignedToName}* ${statusEmoji}\n\n` +
+        `👤 Выполняет: *${task.assignedToName}* ${statusEmoji}\n` +
+        `💫 XP за выполнение: *${category.xp}*\n\n` +
         `Удачи! 💪`,
         { parse_mode: 'Markdown', reply_markup: getMainMenu() }
       );
@@ -437,7 +662,9 @@ bot.on('message', async (msg) => {
       activeTasks.forEach((task, idx) => {
         const isYou = task.assignedTo == userId;
         const marker = isYou ? ' 👈 ТЫ' : '';
-        msg += `${idx + 1}. ${task.category}\n   📝 ${task.task}\n   👤 ${task.assignedToName}${marker}\n\n`;
+        const category = TASK_CATEGORIES[task.category];
+        const xp = category ? category.xp : 10;
+        msg += `${idx + 1}. ${task.category}\n   📝 ${task.task}\n   👤 ${task.assignedToName}${marker}\n   💫 ${xp} XP\n\n`;
       });
       bot.sendMessage(chatId, msg, { parse_mode: 'Markdown', reply_markup: getMainMenu() });
     }
@@ -494,7 +721,6 @@ bot.on('message', async (msg) => {
     if (!isNaN(num) && num > 0) {
       const activeTasks = getActiveTasks();
       if (num <= activeTasks.length) {
-        // Находим индекс в общем массиве
         const today = new Date().toISOString().split('T')[0];
         const allToday = appData.tasks[today] || [];
         const taskToCancel = activeTasks[num - 1];
@@ -514,6 +740,123 @@ bot.on('message', async (msg) => {
       }
     }
     bot.sendMessage(chatId, '❌ Неверный номер. Попробуй ещё раз или нажми "Назад".');
+    return;
+  }
+
+  // === ВЫПОЛНЕНО ===
+  if (text === '✅ Выполнено') {
+    const activeTasks = getActiveTasks();
+    if (activeTasks.length === 0) {
+      bot.sendMessage(chatId,
+        '📋 Нет активных заданий! Распредели задания сначала 🎲',
+        { reply_markup: getMainMenu() }
+      );
+      return;
+    }
+
+    // Показываем только задания, назначенные этому пользователю
+    const myTasks = activeTasks.filter(t => t.assignedTo == userId);
+    if (myTasks.length === 0) {
+      bot.sendMessage(chatId,
+        '🤷 У тебя нет заданий на сегодня! Может, поможешь другому? 😊',
+        { reply_markup: getMainMenu() }
+      );
+      return;
+    }
+
+    setUserState(chatId, { menu: 'complete' });
+    let msg = '✅ *Какое задание выполнено?*\n\nВыбери номер:\n\n';
+    myTasks.forEach((task, idx) => {
+      const category = TASK_CATEGORIES[task.category];
+      const xp = category ? category.xp : 10;
+      msg += `${idx + 1}. ${task.task} 💫 ${xp} XP\n`;
+    });
+    msg += '\nНапиши номер задания:';
+    bot.sendMessage(chatId, msg, { parse_mode: 'Markdown', reply_markup: getBackButton() });
+    return;
+  }
+
+  // Обработка выполнения задания
+  if (state.menu === 'complete') {
+    const num = parseInt(text);
+    if (!isNaN(num) && num > 0) {
+      const activeTasks = getActiveTasks();
+      const myTasks = activeTasks.filter(t => t.assignedTo == userId);
+
+      if (num <= myTasks.length) {
+        const taskToComplete = myTasks[num - 1];
+        const today = new Date().toISOString().split('T')[0];
+        const allToday = appData.tasks[today] || [];
+        const realIndex = allToday.findIndex(t =>
+          t.task === taskToComplete.task && t.assignedTo === taskToComplete.assignedTo && t.status === 'active'
+        );
+
+        if (realIndex !== -1) {
+          const result = completeTask(realIndex, userId);
+          if (result) {
+            const { task, xpEarned } = result;
+            const stats = appData.stats[userId];
+            const { currentLevel, nextLevel } = getLevel(stats.xp);
+
+            // Проверяем новые достижения
+            const newAchievements = checkAndAwardAchievements(userId);
+
+            let responseMsg = `🎉 *Задание выполнено!*\n\n` +
+              `📝 ${task.task}\n` +
+              `💫 Получено: *+${xpEarned} XP*\n` +
+              `⭐ Уровень: ${stats.level} — ${currentLevel.title}\n`;
+
+            if (nextLevel) {
+              const bar = getXPBar(stats.xp, nextLevel.xpNeeded, currentLevel.xpNeeded);
+              responseMsg += `${bar} ${stats.xp}/${nextLevel.xpNeeded}\n`;
+            }
+
+            responseMsg += `\n🔥 Серия: ${stats.streak} дн.\n`;
+            responseMsg += `📝 Всего выполнено: ${stats.completedCount}\n`;
+
+            // Показываем новые достижения
+            if (newAchievements.length > 0) {
+              responseMsg += `\n🏅 *НОВЫЕ ДОСТИЖЕНИЯ:*\n`;
+              for (const ach of newAchievements) {
+                responseMsg += `  ${ach.name} — ${ach.desc}\n`;
+              }
+            }
+
+            setUserState(chatId, { menu: 'main' });
+            bot.sendMessage(chatId, responseMsg, { parse_mode: 'Markdown', reply_markup: getMainMenu() });
+            return;
+          }
+        }
+      }
+    }
+    bot.sendMessage(chatId, '❌ Неверный номер. Попробуй ещё раз или нажми "Назад".');
+    return;
+  }
+
+  // === СТАТИСТИКА ===
+  if (text === '📊 Статистика') {
+    setUserState(chatId, { menu: 'stats' });
+    const statsMsg = getStatsMessage(userId);
+    bot.sendMessage(chatId, statsMsg, {
+      parse_mode: 'Markdown',
+      reply_markup: {
+        keyboard: [['🏅 Достижения'], ['◀️ Назад']],
+        resize_keyboard: true,
+      }
+    });
+    return;
+  }
+
+  // === ДОСТИЖЕНИЯ ===
+  if (text === '🏅 Достижения') {
+    const achMsg = getAchievementsMessage(userId);
+    bot.sendMessage(chatId, achMsg, {
+      parse_mode: 'Markdown',
+      reply_markup: {
+        keyboard: [['📊 Статистика'], ['◀️ Назад']],
+        resize_keyboard: true,
+      }
+    });
     return;
   }
 
@@ -578,7 +921,6 @@ bot.on('message', async (msg) => {
         return;
       }
 
-      // Генерируем идеи блюд
       bot.sendMessage(chatId, '🤖 Генерирую идеи блюд...');
 
       const idea = await generateMealIdea(state.mealType, selected);
@@ -627,7 +969,6 @@ bot.on('message', async (msg) => {
   }
 
   // === ДЕФОЛТ ===
-  // Если ничего не подошло — возвращаем в главное меню
   setUserState(chatId, { menu: 'main' });
   bot.sendMessage(chatId,
     '🤔 Не понял команду. Вот главное меню:',
