@@ -1,0 +1,2 @@
+     1	worker: node bot.js
+     2	
